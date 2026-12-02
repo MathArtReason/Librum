@@ -1,3 +1,4 @@
+
 name: Build SimpleReader APK
 
 on:
@@ -6,7 +7,7 @@ on:
     branches:
       - main
     paths:
-      - 'SimpleReader-source.zip'
+      - 'SimpleReader-BookBrowser-integrated.zip'
       - '.github/workflows/**'
 
 jobs:
@@ -33,8 +34,10 @@ jobs:
             pkg-config unzip wget p7zip-full \
             python3 ccache
 
-      - name: Extract SimpleReader
-        run: unzip -q SimpleReader-source.zip
+      - name: Extract integrated SimpleReader
+        run: |
+          unzip -q SimpleReader-BookBrowser-integrated.zip
+          test -f SimpleReader-BookBrowser-integrated/apply.py
 
       - name: Clone KOReader
         run: |
@@ -44,17 +47,17 @@ jobs:
             https://github.com/koreader/koreader.git \
             koreader-simplereader
 
-      - name: Check SimpleReader modifications
+      - name: Check integrated modifications
         run: |
-          python3 SimpleReader-source/apply.py \
+          python3 SimpleReader-BookBrowser-integrated/apply.py \
             koreader-simplereader --check
 
-      - name: Apply SimpleReader modifications
+      - name: Apply SimpleReader and BookBrowser modifications
         run: |
-          python3 SimpleReader-source/apply.py \
+          python3 SimpleReader-BookBrowser-integrated/apply.py \
             koreader-simplereader
 
-      - name: Build SimpleReader APK
+      - name: Build integrated SimpleReader APK
         working-directory: koreader-simplereader
         run: |
           unset ANDROID_HOME ANDROID_SDK_ROOT
@@ -74,7 +77,28 @@ jobs:
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
             -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$APKSIGNER"
           "$APKSIGNER" verify --verbose output/SimpleReader.apk
+
+      - name: Verify APK package and components
+        run: |
+          AAPT=$(find "$ANDROID_HOME/build-tools" \
+            -name aapt -type f | sort -V | tail -n 1)
+          test -n "$AAPT"
+
+          "$AAPT" dump badging output/SimpleReader.apk \
+            > output/apk-info.txt
+
+          grep -F "package: name='org.simplereader.app'" \
+            output/apk-info.txt
+
+          grep -F "arm64-v8a" output/apk-info.txt
+
+          "$AAPT" dump xmltree output/SimpleReader.apk \
+            AndroidManifest.xml > output/manifest.txt
+
+          grep -F "ru.bookbrowser.MainActivity" \
+            output/manifest.txt
 
       - uses: actions/upload-artifact@v4
         with:

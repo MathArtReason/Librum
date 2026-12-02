@@ -1,0 +1,4 @@
+<resources>
+    <string name="page_counter">%1$s/%2$s</string>
+    <string name="page_progress">Страница %1$s из %2$s</string>
+</resources>

@@ -1,0 +1,35 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <queries>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:mimeType="image/vnd.djvu" /></intent>
+    </queries>
+    <application android:label="Librum" android:icon="@mipmap/icon" android:theme="@style/AppTheme"
+        android:requestLegacyExternalStorage="true" android:usesCleartextTraffic="false" android:allowBackup="false">
+        <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".SiteActivity" android:exported="false" android:process=":site"
+            android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden" />
+        <!-- Android 14 exempts VPN services after VpnService.prepare consent. No alarm permission is needed. -->
+        <service android:name=".LibrumVpnService" android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE" android:process=":vpn"
+            android:foregroundServiceType="systemExempted" tools:ignore="ForegroundServicePermission">
+            <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+        </service>
+        <provider android:name=".LocalBookProvider" android:authorities="${applicationId}.books"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>
+

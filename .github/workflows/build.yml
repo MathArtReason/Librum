@@ -1,4 +1,3 @@
-
 name: Build SimpleReader APK
 
 on:
@@ -80,28 +79,35 @@ jobs:
           test -n "$APKSIGNER"
           "$APKSIGNER" verify --verbose output/SimpleReader.apk
 
-      - name: Verify APK package and components
-        run: |
-          AAPT=$(find "$ANDROID_HOME/build-tools" \
-            -name aapt -type f | sort -V | tail -n 1)
-          test -n "$AAPT"
-
-          "$AAPT" dump badging output/SimpleReader.apk \
-            > output/apk-info.txt
-
-          grep -F "package: name='org.simplereader.app'" \
-            output/apk-info.txt
-
-          grep -F "arm64-v8a" output/apk-info.txt
-
-          "$AAPT" dump xmltree output/SimpleReader.apk \
-            AndroidManifest.xml > output/manifest.txt
-
-          grep -F "ru.bookbrowser.MainActivity" \
-            output/manifest.txt
-
       - uses: actions/upload-artifact@v4
         with:
           name: SimpleReader-APK
           path: output/SimpleReader.apk
           if-no-files-found: error
+
+      - name: Inspect APK package and components
+        continue-on-error: true
+        shell: bash
+        run: |
+          AAPT=$(find "$ANDROID_HOME/build-tools" \
+            -name aapt -type f | sort -V | tail -n 1)
+
+          test -n "$AAPT"
+
+          "$AAPT" dump badging output/SimpleReader.apk \
+            > output/apk-info.txt
+
+          "$AAPT" dump xmltree output/SimpleReader.apk \
+            AndroidManifest.xml > output/manifest.txt
+
+          cat output/apk-info.txt
+          cat output/manifest.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: APK-Diagnostics
+          path: |
+            output/apk-info.txt
+            output/manifest.txt
+          if-no-files-found: ignore

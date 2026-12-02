@@ -1,12 +1,18 @@
-name: Build Book Browser APK
+name: Build SimpleReader APK
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+    paths:
+      - 'SimpleReader-source.zip'
+      - '.github/workflows/**'
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
@@ -16,18 +22,62 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake build-essential \
+            ca-certificates cmake gcc-multilib \
+            gettext git libtool libtool-bin \
+            meson nasm ninja-build patch \
+            pkg-config unzip wget p7zip-full \
+            python3 ccache
 
-      - name: Extract project
-        run: unzip -q BookBrowser-v0.1.zip
+      - name: Extract SimpleReader
+        run: unzip -q SimpleReader-source.zip
 
-      - name: Build APK
-        working-directory: BookBrowser-v0.1
-        run: gradle assembleDebug --no-daemon
+      - name: Clone KOReader
+        run: |
+          git clone \
+            --branch v2026.07.1 \
+            --recurse-submodules \
+            https://github.com/koreader/koreader.git \
+            koreader-simplereader
+
+      - name: Check SimpleReader modifications
+        run: |
+          python3 SimpleReader-source/apply.py \
+            koreader-simplereader --check
+
+      - name: Apply SimpleReader modifications
+        run: |
+          python3 SimpleReader-source/apply.py \
+            koreader-simplereader
+
+      - name: Build SimpleReader APK
+        working-directory: koreader-simplereader
+        run: |
+          unset ANDROID_HOME ANDROID_SDK_ROOT
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT
+          ./kodev release --debug android-arm64
+
+      - name: Prepare APK
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(koreader-simplereader/koreader-android-arm64*.apk)
+          test "${#apks[@]}" -eq 1
+          mkdir -p output
+          cp "${apks[0]}" output/SimpleReader.apk
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose output/SimpleReader.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: BookBrowser-APK
-          path: BookBrowser-v0.1/app/build/outputs/apk/debug/*.apk
+          name: SimpleReader-APK
+          path: output/SimpleReader.apk
+          if-no-files-found: error

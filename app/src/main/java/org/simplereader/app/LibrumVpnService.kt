@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -24,7 +25,12 @@ import libXray.LibXray
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.bookbrowser.SitePolicy
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.UnknownHostException
+import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -34,9 +40,12 @@ internal const val VPN_RESULT_READY = 1
 internal const val VPN_RESULT_ERROR = 2
 internal const val VPN_RESULT_PROBING = 3
 internal const val VPN_RESULT_STOPPING = 4
+internal const val VPN_RESULT_RESOLVING = 5
+internal const val VPN_RESULT_VERIFYING = 6
 internal const val VPN_NETWORK = "librum-vpn-network"
 internal const val OTHER_VPN_MESSAGE = "Сначала отключите другой VPN в настройках Android."
 internal const val STOPPING_VPN_MESSAGE = "Предыдущий сеанс VPN Librum ещё завершает работу."
+internal const val VPN_NETWORK_LOST_MESSAGE = "Сеть для VPN отключилась. После восстановления сети нажмите «Повторить»."
 private const val START = "org.simplereader.app.vpn.START"
 private const val STOP = "org.simplereader.app.vpn.STOP"
 private const val CHANNEL = "librum-vpn"
@@ -44,6 +53,7 @@ private const val PROBE_BATCH_SIZE = 5
 private const val PROBE_TIMEOUT_SECONDS = 6
 private const val SAVED_PROBE_TIMEOUT_SECONDS = 2
 private const val PROBE_CACHE_TTL_MILLIS = 15 * 60 * 1000L
+private const val MAX_TUNNEL_CHECKS = 3
 
 internal fun Intent.networkExtra(name: String): Network? {
     return if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(name, Network::class.java)
@@ -52,6 +62,14 @@ internal fun Intent.networkExtra(name: String): Network? {
 
 internal fun ConnectivityManager.isVpn(network: Network): Boolean =
     getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+internal fun ConnectivityManager.watchInternetNetworks(callback: ConnectivityManager.NetworkCallback, handler: Handler) {
+    val request = NetworkRequest.Builder()
+        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        .build()
+    registerNetworkCallback(request, callback, handler)
+}
 
 @Suppress("DEPRECATION")
 internal fun ConnectivityManager.vpnConnections(): List<NetworkCapabilities> =
@@ -85,7 +103,6 @@ internal fun vpnStopIntent(context: Context) =
     Intent(context, LibrumVpnService::class.java).setAction(STOP)
 
 class LibrumVpnService : VpnService() {
-    private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val stopping = AtomicBoolean(false)
     private var receiver: ResultReceiver? = null
@@ -93,16 +110,19 @@ class LibrumVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     private var coreRunning = false
     private var coreLoaded = false
+    @Volatile private var establishedNetwork: Network? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val savedSelection by lazy { getSharedPreferences("vpn-node-selection", MODE_PRIVATE) }
 
     companion object {
-        private var instances = 0
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        instances++
+        // Xray's instance, resolver and dialer registration are process-wide.
+        private val worker = Executors.newSingleThreadExecutor()
+        @Volatile private var activeService: LibrumVpnService? = null
+        private val protector = DialerController { fd ->
+            fd in 0..Int.MAX_VALUE.toLong() && activeService?.protect(fd.toInt()) == true
+        }
+        private var protectorRegistered = false
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -133,12 +153,31 @@ class LibrumVpnService : VpnService() {
             val item = notification()
             if (Build.VERSION.SDK_INT >= 34) startForeground(23, item, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
             else startForeground(23, item)
+            watchNetworks(underlying)
         } catch (_: RuntimeException) {
             finishSession("Android не разрешил запуск службы VPN.")
             return START_NOT_STICKY
         }
         worker.submit { connect(underlying, nodes, callback) }
         return START_NOT_STICKY
+    }
+
+    private fun watchNetworks(underlying: Network) {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                when (network) {
+                    underlying -> finishSession(VPN_NETWORK_LOST_MESSAGE)
+                    establishedNetwork -> finishSession("Соединение VPN Librum прервано.")
+                }
+            }
+        }
+        connectivity.watchInternetNetworks(callback, main)
+        networkCallback = callback
+    }
+
+    private fun stopWatchingNetworks() {
+        networkCallback?.let { connectivity.unregisterNetworkCallback(it) }
+        networkCallback = null
     }
 
     private fun notification(): Notification {
@@ -159,6 +198,7 @@ class LibrumVpnService : VpnService() {
     private fun connect(underlying: Network, nodes: List<String>, callback: ResultReceiver?) {
         try {
             connectivity.vpnConnectionProblem()?.let { throw VpnProblem(it) }
+            if (!connectivity.isPhysical(underlying)) throw VpnProblem("Сеть для запуска VPN недоступна.")
             if (stopping.get()) return
             val candidates = loadOutbounds(nodes)
             if (stopping.get()) return
@@ -169,10 +209,26 @@ class LibrumVpnService : VpnService() {
                 is Inet6Address -> "[${dns.hostAddress}]:53"
                 else -> "${dns.hostAddress}:53"
             }
-            val protector = DialerController { fd -> fd in 0..Int.MAX_VALUE.toLong() && protect(fd.toInt()) }
-            LibXray.registerDialerController(protector)
+            activeService = this
+            if (!protectorRegistered) {
+                LibXray.registerDialerController(protector)
+                protectorRegistered = true
+            }
             LibXray.setDNS(protector, dnsEndpoint)
-            val outbound = selectOutbound(candidates, underlying, callback) ?: return
+            // DNS changes for unrelated nodes should not invalidate the saved winner.
+            val signature = MessageDigest.getInstance("SHA-256")
+                .digest("${underlying.networkHandle}|${JSONArray(candidates)}".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val resolved = resolveOutbounds(candidates, underlying, callback) ?: return
+            val cached = cachedOutbound(resolved, signature)
+            fun alternatives(exclude: Int?) = rankOutbounds(resolved, exclude, callback).ifEmpty {
+                if (!stopping.get() && resolved != candidates) rankOutbounds(candidates, exclude, callback) else emptyList()
+            }
+            val initial = if (cached != null) listOf(cached) else alternatives(null)
+            if (initial.isEmpty()) {
+                if (stopping.get()) return
+                throw VpnProblem("Ни один VPN-узел не прошёл проверку доступа к каталогу.")
+            }
             if (stopping.get()) return
             val session = UUID.randomUUID().hashCode() and 0xffff
             val local = "10.63.${session ushr 8}.${(session and 0x7f) * 2 + 1}"
@@ -189,26 +245,41 @@ class LibrumVpnService : VpnService() {
                 .establish() ?: throw VpnProblem("Android не открыл VPN-интерфейс.")
             tunnel = fd
 
-            val config = JSONObject()
-                .put("log", JSONObject().put("loglevel", "none"))
-                .put("env", JSONObject().put("xray.tun.fd", fd.fd.toString()))
-                .put("inbounds", JSONArray().put(JSONObject().put("protocol", "tun").put("tag", "librum")
-                    .put("settings", JSONObject().put("name", "librum").put("mtu", 1500))))
-                .put("outbounds", JSONArray().put(outbound))
-            if (stopping.get()) return
-            invokeCore("runXray", JSONObject().put("xrayJson", config.toString()), "Не удалось запустить встроенный Xray.")
-            coreRunning = true
-            val limit = SystemClock.elapsedRealtime() + 5000
-            while (!stopping.get() && SystemClock.elapsedRealtime() < limit) {
-                val network = connectivity.activeNetwork
-                if (network != null && connectivity.isVpn(network) &&
-                    connectivity.getLinkProperties(network)?.linkAddresses?.any { it.address.hostAddress == local } == true) {
-                    if (!stopping.get()) callback?.send(VPN_RESULT_READY, Bundle().apply { putParcelable(VPN_NETWORK, network) })
-                    return
+            var accessibleFallback: RankedOutbound? = null
+            fun test(outbound: RankedOutbound): Network? {
+                if (stopping.get()) return null
+                callback?.send(VPN_RESULT_VERIFYING, null)
+                val network = startTunnel(outbound.config, fd.fd, local) ?: return null
+                val status = catalogStatus(network)
+                if (status != null && accessibleFallback == null) accessibleFallback = outbound
+                if (status != null && status in 200..299) {
+                    if (outbound !== cached) {
+                        savedSelection.edit()
+                            .putString("signature", signature)
+                            .putInt("winner", outbound.index)
+                            .putLong("measured_at", System.currentTimeMillis())
+                            .apply()
+                    }
+                    return network
                 }
-                Thread.sleep(80)
+                stopCore()
+                if (outbound === cached) savedSelection.edit().clear().apply()
+                return null
             }
-            if (!stopping.get()) throw VpnProblem("Android не активировал сеть Librum.")
+
+            var network = initial.take(MAX_TUNNEL_CHECKS).firstNotNullOfOrNull(::test)
+            if (network == null && cached != null && !stopping.get()) {
+                network = alternatives(cached.index).take(MAX_TUNNEL_CHECKS - 1).firstNotNullOfOrNull(::test)
+            }
+            if (stopping.get()) return
+            // A reachable site can require a browser challenge or a signed-in session.
+            if (network == null) network = accessibleFallback?.let { startTunnel(it.config, fd.fd, local) }
+            if (network == null && !stopping.get()) {
+                throw VpnProblem("Узлы VPN ответили на проверку, но каталог через них недоступен.")
+            }
+            if (network != null && !stopping.get()) {
+                callback?.send(VPN_RESULT_READY, Bundle().apply { putParcelable(VPN_NETWORK, network) })
+            }
         } catch (e: VpnProblem) {
             main.post { finishSession(e.message.orEmpty()) }
         } catch (_: Exception) {
@@ -216,6 +287,57 @@ class LibrumVpnService : VpnService() {
         } catch (_: LinkageError) {
             main.post { finishSession("Библиотека VPN недоступна для этого устройства.") }
         }
+    }
+
+    private fun startTunnel(outbound: JSONObject, fd: Int, local: String): Network? {
+        val config = JSONObject()
+            .put("log", JSONObject().put("loglevel", "none"))
+            .put("env", JSONObject().put("xray.tun.fd", fd.toString()))
+            .put("inbounds", JSONArray().put(JSONObject().put("protocol", "tun").put("tag", "librum")
+                .put("settings", JSONObject().put("name", "librum").put("mtu", 1500))))
+            .put("outbounds", JSONArray().put(outbound))
+        if (stopping.get()) return null
+        invokeCore("runXray", JSONObject().put("xrayJson", config.toString()), "Не удалось запустить встроенный Xray.")
+        coreRunning = true
+        val limit = SystemClock.elapsedRealtime() + 5000
+        while (!stopping.get() && SystemClock.elapsedRealtime() < limit) {
+            val network = connectivity.activeNetwork
+            if (network != null && connectivity.isVpn(network) &&
+                connectivity.getLinkProperties(network)?.linkAddresses?.any { it.address.hostAddress == local } == true) {
+                establishedNetwork = network
+                if (!connectivity.isVpn(network)) throw VpnProblem("Соединение VPN Librum прервано.")
+                return network
+            }
+            Thread.sleep(80)
+        }
+        if (!stopping.get()) throw VpnProblem("Android не активировал сеть Librum.")
+        return null
+    }
+
+    private fun catalogStatus(network: Network): Int? {
+        var url = URL(SitePolicy.HOME)
+        repeat(3) {
+            if (stopping.get() || !SitePolicy.isSite(url.toString())) return null
+            try {
+                val request = network.openConnection(url) as HttpURLConnection
+                try {
+                    request.instanceFollowRedirects = false
+                    request.connectTimeout = 4_000
+                    request.readTimeout = 4_000
+                    request.setRequestProperty("User-Agent", DEFAULT_SITE_AGENT)
+                    request.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+                    request.setRequestProperty("Connection", "close")
+                    val status = request.responseCode
+                    if (status !in setOf(301, 302, 303, 307, 308)) return status.takeIf { it in 100..599 }
+                    url = URL(url, request.getHeaderField("Location") ?: return null)
+                } finally {
+                    request.disconnect()
+                }
+            } catch (_: IOException) {
+                return null
+            }
+        }
+        return null
     }
 
     private fun loadOutbounds(nodes: List<String>): List<JSONObject> {
@@ -242,52 +364,71 @@ class LibrumVpnService : VpnService() {
         return candidates
     }
 
-    private fun selectOutbound(
-        candidates: List<JSONObject>,
-        underlying: Network,
-        callback: ResultReceiver?
-    ): JSONObject? {
-        val signature = MessageDigest.getInstance("SHA-256")
-            .digest("${underlying.networkHandle}|${JSONArray(candidates)}".toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        val savedIndex = savedSelection.getInt("winner", -1)
-        val savedCandidate = candidates.getOrNull(savedIndex)
-            ?.takeIf { savedSelection.getString("signature", null) == signature }
-        val savedDelay = savedCandidate?.let { probeDelays(listOf(it), SAVED_PROBE_TIMEOUT_SECONDS).single() }
-        if (stopping.get()) return null
-        val age = System.currentTimeMillis() - savedSelection.getLong("measured_at", 0)
-        if (savedDelay != null && age in 0 until PROBE_CACHE_TTL_MILLIS) return savedCandidate
+    private fun resolveOutbounds(candidates: List<JSONObject>, network: Network, callback: ResultReceiver?): List<JSONObject>? {
+        val addresses = mutableMapOf<String, String>()
+        return candidates.map { candidate ->
+            if (stopping.get()) return null
+            val copy = JSONObject(candidate.toString())
+            val settings = copy.optJSONObject("settings") ?: return@map candidate
+            val server = settings.optJSONArray("vnext")?.optJSONObject(0) ?: settings
+            val hostname = server.optString("address")
+            if (hostname.isEmpty()) return@map candidate
 
-        var bestDelay = savedDelay ?: Long.MAX_VALUE
-        var bestIndex = if (savedDelay != null) savedIndex else -1
-        val remaining = candidates.indices.filter { savedDelay == null || it != savedIndex }
+            // Resolve on the physical Android network before Xray starts routing traffic.
+            // Keep REALITY and TLS server names from the original profile.
+            val address = addresses.getOrPut(hostname) {
+                callback?.send(VPN_RESULT_RESOLVING, null)
+                try {
+                    val ips = network.getAllByName(hostname)
+                    (ips.firstOrNull { it is Inet4Address } ?: ips.firstOrNull())?.hostAddress.orEmpty()
+                } catch (_: UnknownHostException) {
+                    ""
+                }
+            }
+            if (address.isEmpty() || address == hostname) return@map candidate
+            server.put("address", address)
+            copy
+        }
+    }
+
+    private data class RankedOutbound(val index: Int, val config: JSONObject, val delay: Long)
+
+    private fun cachedOutbound(candidates: List<JSONObject>, signature: String): RankedOutbound? {
+        val index = savedSelection.getInt("winner", -1)
+        val age = System.currentTimeMillis() - savedSelection.getLong("measured_at", 0)
+        if (savedSelection.getString("signature", null) != signature || age !in 0 until PROBE_CACHE_TTL_MILLIS) return null
+        val config = candidates.getOrNull(index) ?: return null
+        val delay = probeDelays(listOf(config), SAVED_PROBE_TIMEOUT_SECONDS).single() ?: return null
+        return RankedOutbound(index, config, delay)
+    }
+
+    private fun rankOutbounds(
+        candidates: List<JSONObject>,
+        excluded: Int?,
+        callback: ResultReceiver?
+    ): List<RankedOutbound> {
+        val ranked = mutableListOf<RankedOutbound>()
+        val remaining = candidates.indices.filter { it != excluded }
         var checked = candidates.size - remaining.size
         for (indexes in remaining.chunked(PROBE_BATCH_SIZE)) {
-            if (stopping.get()) return null
-            // libXray accepts whole seconds. A slower response cannot beat the current result.
-            val timeout = (bestDelay / 1000 + 1).coerceAtMost(PROBE_TIMEOUT_SECONDS.toLong()).toInt()
+            if (stopping.get()) return emptyList()
+            val slowestBackup = ranked.getOrNull(MAX_TUNNEL_CHECKS - 1)?.delay
+            val timeout = slowestBackup?.let { (it / 1000 + 1).coerceAtMost(PROBE_TIMEOUT_SECONDS.toLong()).toInt() }
+                ?: PROBE_TIMEOUT_SECONDS
             val delays = probeDelays(indexes.map { candidates[it] }, timeout)
             for ((offset, index) in indexes.withIndex()) {
                 val delay = delays[offset] ?: continue
-                if (delay < bestDelay) {
-                    bestDelay = delay
-                    bestIndex = index
-                }
+                ranked += RankedOutbound(index, candidates[index], delay)
             }
+            ranked.sortBy { it.delay }
             checked += indexes.size
-            if (stopping.get()) return null
+            if (stopping.get()) return emptyList()
             callback?.send(VPN_RESULT_PROBING, Bundle().apply {
                 putInt("checked", checked)
                 putInt("total", candidates.size)
             })
         }
-        val winner = candidates.getOrNull(bestIndex) ?: throw VpnProblem("Ни один VPN-узел не ответил.")
-        savedSelection.edit()
-            .putString("signature", signature)
-            .putInt("winner", bestIndex)
-            .putLong("measured_at", System.currentTimeMillis())
-            .apply()
-        return winner
+        return ranked
     }
 
     private fun probeDelays(batch: List<JSONObject>, timeoutSeconds: Int): List<Long?> {
@@ -320,6 +461,7 @@ class LibrumVpnService : VpnService() {
 
     private fun finishSession(message: String) {
         if (!stopping.compareAndSet(false, true)) return
+        stopWatchingNetworks()
         receiver?.send(VPN_RESULT_ERROR, Bundle().apply { putString("message", message) })
         receiver = null
         worker.execute {
@@ -330,12 +472,21 @@ class LibrumVpnService : VpnService() {
     }
 
     private fun releaseTunnel() {
-        if (coreRunning) runCatching { invokeCore("stopXray") }
-        coreRunning = false
+        runCatching { stopCore() }
         if (coreLoaded) runCatching { LibXray.resetDNS() }
         coreLoaded = false
+        if (activeService === this) activeService = null
         runCatching { tunnel?.close() }
         tunnel = null
+    }
+
+    private fun stopCore() {
+        if (!coreRunning) return
+        try {
+            invokeCore("stopXray", error = "Не удалось переключить узел VPN.")
+        } finally {
+            coreRunning = false
+        }
     }
 
     override fun onRevoke() {
@@ -348,16 +499,12 @@ class LibrumVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stopWatchingNetworks()
         if (stopping.compareAndSet(false, true)) receiver?.send(VPN_RESULT_ERROR, Bundle().apply {
             putString("message", "Встроенный VPN остановлен.")
         })
         receiver = null
-        instances--
-        worker.submit {
-            releaseTunnel()
-            main.postDelayed({ if (instances == 0) Process.killProcess(Process.myPid()) }, 350)
-        }
-        worker.shutdown()
+        worker.execute { releaseTunnel() }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

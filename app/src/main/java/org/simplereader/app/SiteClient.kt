@@ -87,10 +87,12 @@ internal object SiteHtml {
     }
 }
 
+internal val DEFAULT_SITE_AGENT = "Mozilla/5.0 (Android) Librum/${BuildConfig.VERSION_NAME}"
+
 internal class SiteClient {
     private val jar = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     @Volatile private var imported = ""
-    @Volatile var agent = "Mozilla/5.0 (Android) Librum/${BuildConfig.VERSION_NAME}"
+    @Volatile var agent = DEFAULT_SITE_AGENT
     @Volatile private var current: HttpURLConnection? = null
 
     fun interrupt() { current?.disconnect() }

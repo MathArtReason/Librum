@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.http.SslError
 import android.os.Bundle
 import android.os.Handler
@@ -39,6 +40,7 @@ class SiteActivity : Activity() {
     private var pageEpoch = 0
     private var closing = false
     private var vpnBound = false
+    private var vpnCallback: ConnectivityManager.NetworkCallback? = null
     private var homeReset = false
     private var resetOnHome = false
     private lateinit var compact: String
@@ -56,11 +58,26 @@ class SiteActivity : Activity() {
         val connectivity = getSystemService(ConnectivityManager::class.java)
         if (network == null || !connectivity.isVpn(network) ||
             !runCatching { connectivity.bindProcessToNetwork(network) }.getOrDefault(false)) {
-            setResult(RESULT_OK, Intent().putExtra("vpnLost", true))
-            finish()
+            leaveOnVpnLoss()
             return
         }
         vpnBound = true
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(lost: Network) {
+                if (lost == network) leaveOnVpnLoss()
+            }
+        }
+        try {
+            connectivity.watchInternetNetworks(callback, ui)
+            vpnCallback = callback
+        } catch (_: RuntimeException) {
+            leaveOnVpnLoss()
+            return
+        }
+        if (!connectivity.isVpn(network)) {
+            leaveOnVpnLoss()
+            return
+        }
         expected = (savedInstanceState?.getString("url") ?: intent.getStringExtra("url"))?.takeIf(SitePolicy::isSite) ?: SitePolicy.HOME
         query = savedInstanceState?.getString("query") ?: intent.getStringExtra("query")
         stay = intent.getBooleanExtra("stay", false)
@@ -73,6 +90,14 @@ class SiteActivity : Activity() {
         setContentView(chrome.root)
         immersive()
         attach()
+    }
+
+    private fun leaveOnVpnLoss() {
+        if (closing) return
+        closing = true
+        web?.stopLoading()
+        setResult(RESULT_OK, Intent().putExtra("vpnLost", true))
+        finish()
     }
 
     private fun attach() {
@@ -330,7 +355,9 @@ class SiteActivity : Activity() {
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
         web?.let(::destroyBrowser)
-        if (vpnBound) getSystemService(ConnectivityManager::class.java).bindProcessToNetwork(null)
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        vpnCallback?.let { connectivity.unregisterNetworkCallback(it) }
+        if (vpnBound) connectivity.bindProcessToNetwork(null)
         instances--
         super.onDestroy()
         if (isFinishing && !isChangingConfigurations) ui.postDelayed({

@@ -29,6 +29,8 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
+private const val VPN_PROGRESS_TIMEOUT_MILLIS = 45_000L
+
 internal class BrowserState {
     var query = ""
     var position = -1
@@ -78,6 +80,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
     private var transfer: BookTransfer? = null
     private var closed = false
     private var ready = false
+    private var reconnectOnRetry = false
     private var awaitingSite = false
     private var url = state.history.getOrNull(state.position) ?: SitePolicy.HOME
     private var form: SearchForm? = null
@@ -87,6 +90,9 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
     private var activeResults: ListView? = null
     private var renderedUrl: String? = null
     private val chrome = SearchChrome(host, ::back, ::home, ::forward, library, exitApp, ::search, ::retry, ::chooseProfile)
+    private val vpnWatchdog = Runnable {
+        if (!closed && vpnStarting) showVpnFailure("Служба VPN перестала отвечать. Нажмите «Повторить».")
+    }
     val view = chrome.root
 
     fun start() {
@@ -137,6 +143,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
     }
 
     private fun stopVpn() {
+        handler.removeCallbacks(vpnWatchdog)
         vpnGeneration++
         val launched = vpnLaunched
         ready = false; vpnLaunched = false; vpnStarting = false; vpnNetwork = null; drainingVpn = false
@@ -144,6 +151,19 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         transfer?.cancel(); transfer = null
         stopNetwork()
         if (launched) requestVpnStop()
+    }
+
+    private fun showVpnFailure(message: String) {
+        stopVpn()
+        activeResults = null
+        renderedUrl = null
+        chrome.body.removeAllViews()
+        showSetup(message)
+    }
+
+    private fun expectVpnProgress() {
+        handler.removeCallbacks(vpnWatchdog)
+        handler.postDelayed(vpnWatchdog, VPN_PROGRESS_TIMEOUT_MILLIS)
     }
 
     private fun requestVpnStop() {
@@ -254,6 +274,8 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         val token = ++vpnGeneration
         val shutdownDeadline = SystemClock.elapsedRealtime() + 8_000
         val callback = object : ResultReceiver(handler) {
+            private var resolving = false
+
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
                 if (closed || token != vpnGeneration) return
                 if (resultCode == VPN_RESULT_STOPPING && SystemClock.elapsedRealtime() < shutdownDeadline) {
@@ -263,13 +285,28 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
                     }, 200)
                     return
                 }
+                if (resultCode == VPN_RESULT_RESOLVING) {
+                    if (!resolving) {
+                        resolving = true
+                        chrome.status("Определение адресов VPN-узлов…")
+                    }
+                    expectVpnProgress()
+                    return
+                }
+                if (resultCode == VPN_RESULT_VERIFYING) {
+                    chrome.status("Проверка доступа к каталогу через VPN…")
+                    expectVpnProgress()
+                    return
+                }
                 if (resultCode == VPN_RESULT_PROBING && resultData != null) {
+                    expectVpnProgress()
                     val checked = resultData.getInt("checked")
                     val total = resultData.getInt("total")
                     chrome.status(if (checked < total) "Проверено VPN-узлов: $checked из $total"
                         else "Подключение встроенного VPN…")
                     return
                 }
+                handler.removeCallbacks(vpnWatchdog)
                 vpnStarting = false
                 val network = if (Build.VERSION.SDK_INT >= 33) resultData?.getParcelable(VPN_NETWORK, Network::class.java)
                     else @Suppress("DEPRECATION") resultData?.getParcelable<Network>(VPN_NETWORK)
@@ -278,11 +315,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
                     ready = true
                     navigate(url, at.takeIf { it >= 0 })
                 } else {
-                    stopVpn()
-                    activeResults = null
-                    renderedUrl = null
-                    chrome.body.removeAllViews()
-                    showSetup(resultData?.getString("message") ?: "Не удалось подключить встроенный VPN.")
+                    showVpnFailure(resultData?.getString("message") ?: "Не удалось подключить встроенный VPN.")
                 }
             }
         }
@@ -294,14 +327,19 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
             host.startForegroundService(vpnStartIntent(host, physical, nodes, callback))
             vpnStarting = true
             vpnLaunched = true
+            expectVpnProgress()
         } catch (_: RuntimeException) {
-            vpnStarting = false
-            showSetup("Android не разрешил запуск встроенного VPN.")
+            showVpnFailure("Android не разрешил запуск встроенного VPN.")
         }
     }
 
     private fun retry() {
-        if (!ready) lastInput?.let(::connect) else navigate(url, at.takeIf { it >= 0 })
+        if (ready && !reconnectOnRetry) {
+            navigate(url, at.takeIf { it >= 0 })
+        } else {
+            if (ready) stopVpn()
+            lastInput?.let(::connect)
+        }
     }
 
     private fun search() {
@@ -339,6 +377,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         if (!ready || closed || transfer != null || !SitePolicy.isSite(address)) return
         val network = vpnNetwork ?: return
         stopNetwork()
+        reconnectOnRetry = false
         rememberScroll()
         url = address
         val token = ++epoch
@@ -365,8 +404,10 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
             } catch (e: Exception) {
                 handler.post {
                     if (!closed && token == epoch) {
+                        val siteError = e is IOException && e.message?.startsWith("Ответ сайта:") == true
+                        reconnectOnRetry = e is IOException && e !is javax.net.ssl.SSLException && !siteError
                         val msg = if (e is javax.net.ssl.SSLException) "Ошибка TLS. Соединение остановлено."
-                            else if (e is IOException && e.message?.startsWith("Ответ сайта:") == true) e.message.orEmpty()
+                            else if (siteError) e.message.orEmpty()
                             else "Не удалось открыть страницу. Проверьте подключение."
                         chrome.profileControl(true)
                         chrome.status(msg, true)
@@ -393,11 +434,10 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         awaitingSite = false
         if (closed) return
         if (data?.getBooleanExtra("vpnLost", false) == true) {
-            stopVpn()
-            activeResults = null
-            renderedUrl = null
-            chrome.body.removeAllViews()
-            showSetup("Соединение VPN Librum прервано.")
+            if (ready || vpnStarting) {
+                val networkLost = underlying?.let { !connectivity.isPhysical(it) } == true
+                showVpnFailure(if (networkLost) VPN_NETWORK_LOST_MESSAGE else "Соединение VPN Librum прервано.")
+            }
             return
         }
         if (resultCode != Activity.RESULT_OK || data == null) { library(); return }

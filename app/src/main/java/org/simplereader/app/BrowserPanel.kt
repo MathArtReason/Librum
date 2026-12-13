@@ -14,11 +14,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ResultReceiver
 import android.os.SystemClock
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -417,7 +415,8 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         }
     }
 
-    private fun showFallback(address: String, reason: String, search: String? = null, stay: Boolean = false, plain: Boolean = false) {
+    private fun showFallback(address: String, reason: String, search: String? = null, stay: Boolean = false,
+        homeForward: Boolean = false) {
         if (closed || awaitingSite || !ready) return
         val network = vpnNetwork ?: return
         awaitingSite = true
@@ -425,7 +424,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         chrome.status(reason)
         fallback(Intent(host, SiteActivity::class.java).apply {
             putExtra("url", address); putExtra("query", search); putExtra("input", chrome.search.text.toString())
-            putExtra("stay", stay); putExtra("plain", plain)
+            putExtra("stay", stay); putExtra("homeForward", homeForward)
             putExtra(VPN_NETWORK, network)
         })
     }
@@ -449,6 +448,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
             form = null
         }
         data.getStringExtra("input")?.let { chrome.search.setText(it) }
+        if (data.getBooleanExtra("changeVpn", false)) { chooseProfile(); return }
         if (data.getBooleanExtra("exit", false)) {
             data.getStringExtra("url")?.takeIf { SitePolicy.isSearch(it) || SitePolicy.isBook(it) }?.let {
                 state.visit(it, null)
@@ -458,6 +458,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         }
         http.importSiteCookies(data.getStringExtra("cookies"))
         data.getStringExtra("agent")?.take(512)?.let { http.agent = it }
+        if (data.getBooleanExtra("homeForward", false)) { forward(); return }
         val page = data.getStringExtra("url")?.takeIf(SitePolicy::isSite) ?: SitePolicy.HOME
         url = page
         val file = data.getStringExtra("download")
@@ -475,12 +476,7 @@ internal class BrowserPanel(private val host: Activity, private val state: Brows
         when (page) {
             is SitePage.Home -> {
                 form = page.form
-                chrome.status()
-                page.login?.let { address -> chrome.body.addView(host.action("Войти") {
-                    showFallback(address, "", plain = true)
-                }, FrameLayout.LayoutParams(-1, host.dp(40), Gravity.TOP).apply {
-                    setMargins(host.dp(12), host.dp(4), host.dp(12), 0)
-                }) }
+                showFallback(url, "Подключение к сайту…", homeForward = at + 1 in history.indices)
             }
             is SitePage.Results -> {
                 chrome.status()

@@ -33,7 +33,7 @@ class SiteActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private var query: String? = null
     private var stay = false
-    private var plain = false
+    private var homeForward = false
     private var attempted = false
     private var expected = SitePolicy.HOME
     private var current = SitePolicy.HOME
@@ -81,10 +81,12 @@ class SiteActivity : Activity() {
         expected = (savedInstanceState?.getString("url") ?: intent.getStringExtra("url"))?.takeIf(SitePolicy::isSite) ?: SitePolicy.HOME
         query = savedInstanceState?.getString("query") ?: intent.getStringExtra("query")
         stay = intent.getBooleanExtra("stay", false)
-        plain = intent.getBooleanExtra("plain", false)
+        homeForward = intent.getBooleanExtra("homeForward", false)
+        homeReset = savedInstanceState?.getBoolean("homeReset") == true
         compact = assets.open("simplereader_bookbrowser_compact.js").bufferedReader().use { it.readText() }
         chrome = SearchChrome(this, ::back, ::home, ::forward, { leave() }, { leave(exitApp = true) },
-            ::search, ::retry)
+            ::search, ::retry, editVpn = { leave(changeVpn = true) })
+        chrome.profileControl(SitePolicy.isHome(expected))
         val input = savedInstanceState?.getString("input") ?: intent.getStringExtra("input")
         if (input != null) chrome.search.setText(input)
         setContentView(chrome.root)
@@ -155,22 +157,16 @@ class SiteActivity : Activity() {
         override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) {
             pageEpoch++
             if (SitePolicy.isSite(url)) current = url
-            chrome.controls(true, view.canGoBack(), view.canGoForward())
+            updateControls(view)
         }
 
         override fun onPageFinished(view: WebView, url: String) {
             if (closing || web !== view || view.url != url || !SitePolicy.isDownloadUrl(url)) return
             if (resetOnHome && SitePolicy.isHome(url)) { view.clearHistory(); resetOnHome = false }
-            chrome.controls(true, view.canGoBack(), view.canGoForward())
+            updateControls(view)
             CookieManager.getInstance().flush()
             if (!SitePolicy.isSite(url)) {
                 chrome.status("Страница загрузки. Следуйте указаниям сайта.")
-                view.visibility = View.VISIBLE
-                return
-            }
-            if (plain && url != expected && (SitePolicy.isHome(url) || SitePolicy.isSearch(url) || SitePolicy.isBook(url))) plain = false
-            if (plain) {
-                chrome.status()
                 view.visibility = View.VISIBLE
                 return
             }
@@ -183,11 +179,7 @@ class SiteActivity : Activity() {
                         view.visibility = View.VISIBLE
                     } else if (query != null) {
                         submit(view)
-                    } else if (!stay && !attempted && !chrome.search.hasFocus()) {
-                        attempted = true
-                        returnNative(url, view.settings.userAgentString)
                     } else {
-                        // Allow site authentication links on its actual homepage when native form is unavailable.
                         chrome.status()
                         view.visibility = View.VISIBLE
                     }
@@ -243,7 +235,6 @@ class SiteActivity : Activity() {
 
     private fun home() {
         query = null
-        plain = false
         chrome.search.text.clear()
         chrome.hideKeyboard()
         homeReset = true
@@ -256,7 +247,6 @@ class SiteActivity : Activity() {
         if (value.isBlank()) { chrome.search.requestFocus(); return }
         chrome.hideKeyboard()
         query = value
-        plain = false
         chrome.status("Поиск…")
         val widget = web ?: return
         if (SitePolicy.isHome(widget.url.orEmpty())) submit(widget)
@@ -284,7 +274,16 @@ class SiteActivity : Activity() {
     private fun forward() {
         val view = web ?: return
         if (view.canGoForward()) view.goForward()
+        else if (canForwardFromHome()) returnNative(current, view.settings.userAgentString, forwardFromHome = true)
     }
+
+    private fun canForwardFromHome() = homeForward && !homeReset && SitePolicy.isHome(current)
+
+    private fun updateControls(view: WebView) {
+        chrome.controls(true, view.canGoBack(), view.canGoForward() || canForwardFromHome())
+        chrome.profileControl(SitePolicy.isHome(current))
+    }
+
     private fun back() {
         val view = web ?: return
         if (view.canGoBack()) view.goBack()
@@ -292,7 +291,8 @@ class SiteActivity : Activity() {
         else leave()
     }
 
-    private fun returnNative(url: String, agent: String?, download: String? = null, disposition: String? = null, mime: String? = null) {
+    private fun returnNative(url: String, agent: String?, download: String? = null, disposition: String? = null,
+        mime: String? = null, forwardFromHome: Boolean = false) {
         if (closing) return
         val manager = CookieManager.getInstance()
         manager.flush()
@@ -302,6 +302,7 @@ class SiteActivity : Activity() {
         setResult(RESULT_OK, Intent().apply {
             putExtra("url", url); putExtra("input", chrome.search.text.toString()); putExtra("cookies", header)
             putExtra("homeReset", homeReset)
+            putExtra("homeForward", forwardFromHome)
             putExtra("agent", agent); putExtra("download", download); putExtra("cd", disposition); putExtra("mime", mime)
         })
         finish()
@@ -309,10 +310,11 @@ class SiteActivity : Activity() {
         overridePendingTransition(0, 0)
     }
 
-    private fun leave(exitApp: Boolean = false) {
+    private fun leave(exitApp: Boolean = false, changeVpn: Boolean = false) {
         if (closing) return
         closing = true
         setResult(RESULT_OK, Intent().putExtra("exit", true).putExtra("exitApp", exitApp).putExtra("homeReset", homeReset)
+            .putExtra("changeVpn", changeVpn)
             .putExtra("url", current).putExtra("input", chrome.search.text.toString()))
         finish()
         @Suppress("DEPRECATION")
@@ -325,6 +327,7 @@ class SiteActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("url", current)
         outState.putString("query", query)
+        outState.putBoolean("homeReset", homeReset)
         if (::chrome.isInitialized) outState.putString("input", chrome.search.text.toString())
         super.onSaveInstanceState(outState)
     }

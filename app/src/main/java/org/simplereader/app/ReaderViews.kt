@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -101,7 +102,8 @@ internal fun Context.tabs(browser: Boolean, change: () -> Unit) = column().apply
 }
 
 internal class CatalogView(context: Context, private val onVisible: (List<LocalBook>, Int, Int) -> Unit,
-    private val open: (LocalBook) -> Unit, browser: () -> Unit, private val permission: () -> Unit,
+    private val open: (LocalBook) -> Unit, private val delete: (LocalBook) -> Unit,
+    browser: () -> Unit, private val permission: () -> Unit,
     exit: () -> Unit) : LinearLayout(context) {
     private val labels = listOf("Начатые", "Новые", "Прочитанные")
     private var pages: List<List<LocalBook>> = listOf(emptyList())
@@ -171,7 +173,7 @@ internal class CatalogView(context: Context, private val onVisible: (List<LocalB
                 rows.addLine(context.rule(), height = context.dp(1))
                 category = book.state.category
             }
-            val card = CatalogCard(context, book) { open(book) }
+            val card = CatalogCard(context, book, { open(book) }, { delete(book) })
             cards[book.identity] = card
             rows.addLine(card)
             rows.addLine(context.rule(), height = context.dp(1))
@@ -182,7 +184,8 @@ internal class CatalogView(context: Context, private val onVisible: (List<LocalB
     }
 }
 
-private class CatalogCard(context: Context, private val book: LocalBook, open: () -> Unit) : LinearLayout(context) {
+private class CatalogCard(context: Context, private val book: LocalBook, open: () -> Unit,
+    delete: () -> Unit) : LinearLayout(context) {
     private val cover = ImageView(context).apply {
         scaleType = ImageView.ScaleType.FIT_CENTER
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -213,6 +216,17 @@ private class CatalogCard(context: Context, private val book: LocalBook, open: (
             addLine(title); addLine(author, gap = 5)
         }
         addView(info, LayoutParams(0, -2, 1f).apply { marginStart = context.dp(12) })
+        val trash = ImageButton(context).apply {
+            background = context.border()
+            scaleType = ImageView.ScaleType.CENTER
+            setImageResource(R.drawable.ic_delete_book)
+            contentDescription = context.getString(R.string.delete_book, book.title)
+            setOnClickListener { delete() }
+        }
+        addView(trash, LayoutParams(context.dp(48), context.dp(48)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            marginStart = context.dp(8)
+        })
     }
 
     fun bind(preview: Preview?) {

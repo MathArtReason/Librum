@@ -232,11 +232,16 @@ internal data class Metadata(var title: String = "", var author: String = "", va
 
 internal class BookCache(private val root: File) {
     private val metadataName = "metadata.properties"
+    private fun directory(book: LocalBook) = File(root, "v5-" + book.key)
+
+    fun remove(book: LocalBook) {
+        directory(book).deleteRecursively()
+    }
 
     fun prepare(book: LocalBook): ReadyBook {
         if (!book.unchanged()) throw BookError("Файл изменился. Дождитесь окончания загрузки.")
         root.mkdirs()
-        val directory = File(root, "v5-" + book.key)
+        val directory = directory(book)
         val props = File(directory, metadataName)
         if (props.isFile) {
             directory.setLastModified(System.currentTimeMillis())

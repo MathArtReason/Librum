@@ -25,7 +25,7 @@ internal data class SearchForm(val action: String, val values: List<Pair<String,
 internal data class SiteCard(val title: String, val author: String, val location: String,
     val isDownload: Boolean = false, val label: String = "Скачать", val format: String? = null)
 internal sealed interface SitePage {
-    data class Home(val form: SearchForm, val login: String?) : SitePage
+    data class Home(val form: SearchForm) : SitePage
     data class Results(val cards: List<SiteCard>, val next: String?) : SitePage
     data class Detail(val card: SiteCard) : SitePage
     data class Browser(val reason: String) : SitePage
@@ -48,11 +48,7 @@ internal object SiteHtml {
                 return SitePage.Browser("Форма поиска изменилась.")
             val fields = form.select("input[type=hidden][name]:not([disabled]),input[type=checkbox][checked][name]:not([disabled])")
                 .map { it.attr("name") to it.attr("value").ifBlank { if (it.attr("type") == "checkbox") "on" else "" } }
-            val login = doc.select("a[href]").firstNotNullOfOrNull { link ->
-                val label = "${link.text()} ${link.attr("aria-label")}".trim().lowercase(java.util.Locale.ROOT)
-                if (label in setOf("sign in", "log in", "login", "войти", "вход")) abs(link, "href")?.takeIf(SitePolicy::isSite) else null
-            }
-            return SitePage.Home(SearchForm(action, fields), login)
+            return SitePage.Home(SearchForm(action, fields))
         }
         if (SitePolicy.isSearch(url)) {
             val results = doc.selectFirst("#searchResultBox") ?: return SitePage.Browser("Выдача открывается на сайте.")

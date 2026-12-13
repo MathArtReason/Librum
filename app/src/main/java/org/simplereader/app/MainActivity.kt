@@ -21,6 +21,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
@@ -28,6 +29,8 @@ import java.util.concurrent.Future
 
 private const val SITE_REQUEST = 41
 private const val VPN_REQUEST = 42
+private const val FILES_REQUEST = 51
+private const val DELETE_PERMISSION_REQUEST = 52
 
 internal fun Activity.immersive() {
     window.setWindowAnimations(0)
@@ -58,6 +61,8 @@ class MainActivity : Activity() {
     private val browserState = BrowserState()
     private var downloadedName: String? = null
     private var books: List<LocalBook> = emptyList()
+    private val deletingBooks = hashSetOf<File>()
+    private var pendingDelete: LocalBook? = null
     private var catalogNumber = 0
     private var listJob: Future<*>? = null
     private var coverJob: Future<*>? = null
@@ -183,12 +188,21 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 30) {
             runCatching { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
                 .onFailure { message("Откройте настройки Android и разрешите Librum доступ к файлам.") }
-        } else requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 51)
+        } else requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),
+            FILES_REQUEST)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        if (code == 51) loadLibrary()
+        when (code) {
+            FILES_REQUEST -> loadLibrary()
+            DELETE_PERMISSION_REQUEST -> {
+                val book = pendingDelete ?: return
+                pendingDelete = null
+                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) deleteBook(book)
+                else Toast.makeText(this, R.string.delete_book_permission, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun message(text: String) {
@@ -201,7 +215,7 @@ class MainActivity : Activity() {
     private fun showCatalog() {
         frame.removeAllViews()
         loading = null
-        val view = CatalogView(this, ::covers, ::openBook, ::showBrowser, ::askFiles, ::exitApp)
+        val view = CatalogView(this, ::covers, ::openBook, ::deleteBook, ::showBrowser, ::askFiles, ::exitApp)
         catalog = view
         view.number = catalogNumber
         frame.addView(view)
@@ -265,8 +279,35 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun deleteBook(book: LocalBook) {
+        if (dead || catalog == null || current != null || pendingDelete != null) return
+        if (Build.VERSION.SDK_INT == 29 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingDelete = book
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), DELETE_PERMISSION_REQUEST)
+            return
+        }
+        if (!deletingBooks.add(book.file)) return
+        coverJob?.cancel(true)
+        worker.submit {
+            val deleted = runCatching { library.delete(book) }.getOrDefault(false)
+            if (deleted) runCatching { cache.remove(book) }
+            runOnUiThread {
+                deletingBooks.remove(book.file)
+                if (dead || isFinishing) return@runOnUiThread
+                if (deleted) {
+                    books = books.filterNot { it.identity == book.identity }
+                    catalog?.library(books, false)
+                } else {
+                    Toast.makeText(this, getString(R.string.delete_book_failed, book.title), Toast.LENGTH_SHORT).show()
+                    loadLibrary()
+                }
+            }
+        }
+    }
+
     private fun openBook(book: LocalBook) {
-        if (current != null) return
+        if (current != null || book.file in deletingBooks || pendingDelete?.file == book.file) return
         if (book.kind == "djvu") {
             val uri = Uri.Builder().scheme("content").authority("$packageName.books").appendPath(book.name).build()
             try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/vnd.djvu").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
@@ -492,7 +533,7 @@ class MainActivity : Activity() {
         val panel = BrowserPanel(this, browserState, siteSession, ::requestVpn, ::closeBrowser, ::exitApp, ::openSite) { filename ->
             downloadedName = filename
             closeBrowser()
-            android.widget.Toast.makeText(this, "Книга сохранена", android.widget.Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Книга сохранена", Toast.LENGTH_SHORT).show()
         }
         browser = panel
         frame.addView(panel.view)

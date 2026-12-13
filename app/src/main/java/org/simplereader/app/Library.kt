@@ -115,6 +115,12 @@ internal class Library(private val context: Context) : SQLiteOpenHelper(context,
         }.sortedWith(compareBy<LocalBook> { it.state.category }.thenByDescending { it.state.last }.thenBy { it.file.absolutePath })
     }
 
+    fun delete(book: LocalBook): Boolean {
+        val file = book.file.absoluteFile
+        return file.parentFile == downloadRoot().absoluteFile && file.canonicalFile == file &&
+            book.unchanged() && file.delete()
+    }
+
     fun save(book: LocalBook, state: ReadingState) {
         val row = ContentValues().apply {
             put("path", book.file.absolutePath); put("size", book.size); put("mtime", book.modified)

@@ -10,8 +10,8 @@ android {
         applicationId = providers.gradleProperty("simpleReaderApplicationId").orNull ?: "org.simplereader.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = providers.gradleProperty("simpleReaderVersionCode").orNull?.toInt() ?: 202607024
-        versionName = "0.1"
+        versionCode = providers.gradleProperty("simpleReaderVersionCode").orNull?.toInt() ?: 202607026
+        versionName = "0.2"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildFeatures { buildConfig = true }
